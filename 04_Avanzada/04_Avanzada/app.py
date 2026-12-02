@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import html
 import inspect
+import math
 import os
 import re
 import string
@@ -31,6 +32,8 @@ from shapely.geometry import Point
 from shapely.ops import polylabel
 from streamlit_folium import st_folium
 from streamlit_js_eval import streamlit_js_eval
+
+import dengue
 
 st.set_page_config(page_title="Empadronamiento de aprendizajes · Marcha blanca", page_icon="🗺️", layout="wide",
                    initial_sidebar_state="collapsed")
@@ -420,6 +423,21 @@ geom_dist = DIST.loc[DIST["UBIGEO"] == ubigeo, "geometry"].iloc[0]
 prov, dep = Z["NOM_PROV"].iloc[0].title(), Z["NOM_DEP"].iloc[0].title()
 Z["n_mz"] = Z["ID_ZONA"].map(manzanas_por_zona(URI, ubigeo)).fillna(0).astype(int)
 
+
+# Dengue 2026 (mapa de calor de la DGE) cruzado con las zonas censales: data/dengue_dge_2026.csv
+@st.cache_data(show_spinner="Cruzando casos de dengue con las zonas censales…")
+def _dengue_cruzado(mtime_csv: float):
+    pts, meta = dengue.cargar(BASE)
+    return dengue.cruzar(pts, ZN), meta
+
+
+try:
+    DENG, DENG_META = _dengue_cruzado(dengue.mtime(BASE))
+except FileNotFoundError:
+    DENG, DENG_META = None, None
+Z["dengue"] = (Z["ID_ZONA"].map(dengue.casos_por_zona(DENG, ubigeo)).fillna(0).astype(int)
+               if DENG is not None else 0)
+
 # ----------------------------------------------------------------------------
 # Buscador, coordenadas y GPS
 # ----------------------------------------------------------------------------
@@ -521,11 +539,19 @@ def construir_mapa(zonas: gpd.GeoDataFrame, idsels: tuple, punto: dict | None) -
         style_function=lambda f: {"fillOpacity": 0, "color": "#155240", "weight": 2, "dashArray": "6 4"},
     ).add_to(m)
 
-    cols = ["ID_ZONA", "COD", "etiqueta", "n_mz", "geometry"]
+    cols = ["ID_ZONA", "COD", "etiqueta", "n_mz", "dengue", "geometry"]
+    mx_dengue = int(zonas["dengue"].max())
+
+    def _estilo_zona(f):
+        n = f["properties"].get("dengue") or 0
+        if n > 0:
+            return {"fillColor": dengue.color_escala(n, mx_dengue), "color": "#ffffff", "weight": 1, "fillOpacity": 0.8}
+        return {"fillColor": COLOR_ZONA, "color": "#ffffff", "weight": 1, "fillOpacity": 0.4}
+
     folium.GeoJson(
-        zonas[cols], name="Zonas censales",
-        style_function=lambda f: {"fillColor": COLOR_ZONA, "color": "#ffffff", "weight": 1, "fillOpacity": 0.5},
-        tooltip=folium.GeoJsonTooltip(fields=["COD", "n_mz"], aliases=["Zona", "Manzanas"]),
+        zonas[cols], name="Zonas censales (color = casos de dengue 2026)",
+        style_function=_estilo_zona,
+        tooltip=folium.GeoJsonTooltip(fields=["COD", "n_mz", "dengue"], aliases=["Zona", "Manzanas", "Casos dengue 2026"]),
     ).add_to(m)
 
     # Código de cada zona (009A…) en su centro; se oculta si el zoom es muy bajo.
@@ -540,27 +566,28 @@ def construir_mapa(zonas: gpd.GeoDataFrame, idsels: tuple, punto: dict | None) -
         sels = zonas[zonas["ID_ZONA"].isin(idsels)]
         a0, b0, c0, d0 = sels.total_bounds
         limites = [[b0, a0], [d0, c0]]
-        n_mz_tot = 0
+        # Todas las zonas elegidas comparten dos capas (manzanas y etiquetas), sin importar cuántas sean.
+        capa_mz = folium.FeatureGroup(name="Manzanas de las zonas elegidas")
+        capa_et = folium.FeatureGroup(name="Etiquetas de manzanas")
         for idz, zg in zip(sels["ID_ZONA"], sels.geometry):
             a, b, c, d = zg.bounds
             bounds = (a, b, c, d)
             mz = manzanas_de_zona(URI, idz, bounds)
             if len(mz):
-                n_mz_tot += len(mz)
                 folium.GeoJson(
-                    mz, name=f"Manzanas {zonas.loc[zonas.ID_ZONA == idz, 'COD'].iloc[0]}",
+                    mz,
                     style_function=lambda f: {"fillColor": "#2b4085", "color": "#2b4085",
                                               "weight": 1, "fillOpacity": 0.25},
                     tooltip=folium.GeoJsonTooltip(fields=["MANZANA"], aliases=["Manzana"]),
-                ).add_to(m)
-                grupo_mz = folium.FeatureGroup(name=f"Etiquetas manzanas {zonas.loc[zonas.ID_ZONA == idz, 'COD'].iloc[0]}")
+                ).add_to(capa_mz)
                 for lat, lon, texto in centros_manzanas(URI, idz, bounds):
-                    etiqueta_mapa(texto, "lbl-mz", lat, lon).add_to(grupo_mz)
-                grupo_mz.add_to(m)
+                    etiqueta_mapa(texto, "lbl-mz", lat, lon).add_to(capa_et)
+        capa_mz.add_to(m)
+        capa_et.add_to(m)
         folium.GeoJson(
             sels[cols], name="Zonas elegidas",
             style_function=lambda f: {"fillOpacity": 0, "color": COLOR_SEL, "weight": 4},
-            tooltip=folium.GeoJsonTooltip(fields=["COD", "n_mz"], aliases=["Zona", "Manzanas"]),
+            tooltip=folium.GeoJsonTooltip(fields=["COD", "n_mz", "dengue"], aliases=["Zona", "Manzanas", "Casos dengue 2026"]),
         ).add_to(m)
     if punto:
         folium.Marker([punto["lat"], punto["lon"]], tooltip=punto["label"],
@@ -568,6 +595,18 @@ def construir_mapa(zonas: gpd.GeoDataFrame, idsels: tuple, punto: dict | None) -
         if not idsels:
             lat, lon = punto["lat"], punto["lon"]
             limites = [[lat - 0.004, lon - 0.004], [lat + 0.004, lon + 0.004]]
+    if DENG is not None:
+        pd_ = DENG[DENG["ubigeo"] == ubigeo]
+        for tipo, nombre, color, mostrar in (
+                (dengue.GEO, "Dengue 2026 · casos georreferenciados", "#b30000", True),
+                (dengue.REF, "Dengue 2026 · ubicación referencial (centro poblado)", "#6a3d9a", False)):
+            grupo = folium.FeatureGroup(name=nombre, show=mostrar)
+            for la, lo, n in zip(pd_.loc[pd_["tipo"] == tipo, "lat"], pd_.loc[pd_["tipo"] == tipo, "lon"],
+                                 pd_.loc[pd_["tipo"] == tipo, "casos"]):
+                folium.CircleMarker([la, lo], radius=3 + 1.6 * math.sqrt(n), color=color, weight=1, fill=True,
+                                    fill_color=color, fill_opacity=0.55,
+                                    tooltip=f"{n} caso(s) en este punto").add_to(grupo)
+            grupo.add_to(m)
     folium.LayerControl(collapsed=True).add_to(m)
     # Estilo de las etiquetas y visibilidad según el zoom (zonas desde 12, manzanas desde 16).
     m.get_root().header.add_child(folium.Element(
@@ -607,3 +646,58 @@ st_folium(mapa, height=640, use_container_width=True, returned_objects=[], key=c
 
 st.caption("Capas: marco censal INEI (distritos, zonas, manzanas, ejes viales). "
            "Direcciones: servicio de búsqueda de GEOPERÚ.")
+
+
+# ----------------------------------------------------------------------------
+# Dengue 2026 por zona censal (mapa de calor de la DGE/CDC Perú)
+# ----------------------------------------------------------------------------
+st.divider()
+st.subheader(f"Dengue 2026 por zona censal · {dname}")
+if DENG is None:
+    st.info("No encontré data/dengue_dge_2026.csv. Revisa la sección «Dengue 2026» del LEEME para generarlo.")
+else:
+    R = dengue.resumen(DENG, ubigeo)
+    fila_meta = DENG_META[DENG_META["ubigeo"] == ubigeo]
+    meta = fila_meta.iloc[0] if len(fila_meta) else None
+    k1, k2, k3, k4 = st.columns(4)
+    if meta is not None:
+        k1.metric("Casos notificados (DGE)", fmt(meta["notificados"]))
+        k2.metric("Georreferenciados", f"{fmt(meta['georreferenciados'])} · {100 * meta['georreferenciados'] / meta['notificados']:.0f} %")
+    else:
+        k1.metric("Georreferenciados", fmt(R["georref"]))
+    k3.metric("Dentro de zonas del distrito", fmt(R["georref_en_zonas"]))
+    k4.metric("Solo ubicación referencial", fmt(R["referencial"]))
+
+    tz = Z.loc[Z["dengue"] > 0, ["COD", "dengue", "n_mz"]].sort_values("dengue", ascending=False).reset_index(drop=True)
+    tz["por_100_manzanas"] = (100 * tz["dengue"] / tz["n_mz"].where(tz["n_mz"] > 0)).round(1)
+    tz.columns = ["Zona", "Casos dengue 2026", "Manzanas", "Casos por 100 manzanas"]
+    if tz.empty:
+        st.info(f"Ningún caso georreferenciado de {dname} cae dentro de sus zonas censales.")
+    else:
+        g1, g2 = st.columns([1, 1])
+        with g1:
+            st.markdown("**Zonas con más casos**")
+            st.bar_chart(tz.head(15).set_index("Zona")["Casos dengue 2026"], color="#b30000")
+        with g2:
+            st.markdown(f"**Detalle ({len(tz)} zonas con casos)**")
+            st.dataframe(tz, hide_index=True, height=330, **ANCHO_DF)
+        st.download_button("⬇️ Descargar casos por zona (CSV)", tz.to_csv(index=False).encode("utf-8-sig"),
+                           file_name=f"dengue2026_zonas_{dname.lower().replace(' ', '_')}.csv", mime="text/csv")
+
+    notas = []
+    if R["georref_fuera"]:
+        notas.append(f"{fmt(R['georref_fuera'])} caso(s) georreferenciado(s) de {dname} caen fuera de las zonas censales "
+                     "de este distrito (otro distrito o fuera del marco) y no se cuentan por zona.")
+    if R["puntos_coinc_altas"]:
+        notas.append(f"{R['puntos_coinc_altas']} punto(s) concentran 10 o más casos en la misma coordenada "
+                     f"(máximo {fmt(R['casos_max_punto'])}): suele ser una dirección incompleta ubicada en una calle o lote, "
+                     "así que el conteo de esa zona puede estar inflado.")
+    if R["referencial"]:
+        notas.append(f"{fmt(R['referencial'])} caso(s) solo tienen ubicación referencial (centro poblado o establecimiento "
+                     "que notificó); no se asignan a una zona. Se pueden ver como capa aparte en el mapa.")
+    for n_ in notas:
+        st.caption("⚠️ " + n_)
+    if meta is not None:
+        st.caption(f"Fuente: Mapa de calor de dengue, DGE/CDC Perú (casos autóctonos confirmados y probables). "
+                   f"Período {meta['desde']} a {meta['hasta']}, corte {meta['corte']}; datos extraídos el {meta['extraido']}. "
+                   "El mapa solo permite consultar desde el 2026-07-01. Color de las zonas: más oscuro = más casos.")
