@@ -65,6 +65,15 @@ SEARCH_URL = _cfg("GEOPERU_SEARCH_URL", "https://www.geoidep.gob.pe/geoapify")
 GEOAPIFY_KEY = _cfg("GEOAPIFY_API_KEY")
 UA = {"User-Agent": "zonas-censales-streamlit/0.3 (uso interno)"}
 
+# Puntos de interés para el perifoneo (colegios, mercados, comedores/ollas, parques): data/puntos_interes_*.geojson
+POI_DIR = Path(__file__).parent / "data"
+POI_ESTILO = {   # tipo -> (color del marcador, ícono Font Awesome, nombre en plural)
+    "Colegio": ("red", "graduation-cap", "Colegios"),
+    "Mercado": ("orange", "shopping-basket", "Mercados"),
+    "Comedor popular / olla común": ("purple", "cutlery", "Comedores populares / ollas comunes"),
+    "Parque": ("green", "tree", "Parques"),
+}
+
 LAT_PERU, LON_PERU = (-18.5, 0.5), (-81.5, -68.5)
 COLOR_ZONA, COLOR_SEL = "#84d0d4", "#f26529"   # paleta IPA: azul claro / rojo-naranja
 COLUMNAS_GRID = 8
@@ -438,6 +447,31 @@ except FileNotFoundError:
 Z["dengue"] = (Z["ID_ZONA"].map(dengue.casos_por_zona(DENG, ubigeo)).fillna(0).astype(int)
                if DENG is not None else 0)
 
+
+# Puntos de interés (Google Maps) para apoyar el perifoneo. Cada GeoJSON trae la columna «ubigeo».
+@st.cache_data(show_spinner=False)
+def cargar_poi(firma: tuple) -> gpd.GeoDataFrame | None:
+    archivos = sorted(POI_DIR.glob("puntos_interes_*.geojson"))
+    if not archivos:
+        return None
+    return pd.concat([gpd.read_file(a) for a in archivos], ignore_index=True)
+
+
+POI = cargar_poi(tuple((a.name, a.stat().st_mtime) for a in sorted(POI_DIR.glob("puntos_interes_*.geojson"))))
+POI_D = POI[POI["ubigeo"] == ubigeo] if POI is not None else None
+
+
+def popup_poi(r) -> folium.Popup:
+    e = lambda c: html.escape(str(r.get(c, "") or ""))
+    filas = [f"<b>{e('nombre')}</b>", f"{e('tipo')} · Zona {e('zona')}"]
+    if str(r.get("ubicacion", "")).startswith("Borde"):
+        filas.append(f"<i>{e('ubicacion')}</i>")
+    if r.get("sector_perifoneo") and r["sector_perifoneo"] != "Sin perifoneo asignado":
+        filas.append(e("sector_perifoneo"))
+    if r.get("enlace_google_maps"):
+        filas.append(f'<a href="{e("enlace_google_maps")}" target="_blank" rel="noopener">Abrir en Google Maps</a>')
+    return folium.Popup("<br>".join(filas), max_width=260)
+
 # ----------------------------------------------------------------------------
 # Buscador, coordenadas y GPS
 # ----------------------------------------------------------------------------
@@ -607,6 +641,17 @@ def construir_mapa(zonas: gpd.GeoDataFrame, idsels: tuple, punto: dict | None) -
                                     fill_color=color, fill_opacity=0.55,
                                     tooltip=f"{n} caso(s) en este punto").add_to(grupo)
             grupo.add_to(m)
+    if POI_D is not None and len(POI_D):
+        for tipo, (color, icono, plural) in POI_ESTILO.items():
+            sub = POI_D[POI_D["tipo"] == tipo]
+            if not len(sub):
+                continue
+            grupo = folium.FeatureGroup(name=f"Puntos de interés · {plural} ({len(sub)})", show=True)
+            for _, r in sub.iterrows():
+                folium.Marker([r.geometry.y, r.geometry.x], tooltip=f"{r['nombre']} ({tipo})",
+                              popup=popup_poi(r),
+                              icon=folium.Icon(color=color, icon=icono, prefix="fa")).add_to(grupo)
+            grupo.add_to(m)
     folium.LayerControl(collapsed=True).add_to(m)
     # Estilo de las etiquetas y visibilidad según el zoom (zonas desde 12, manzanas desde 16).
     m.get_root().header.add_child(folium.Element(
@@ -645,7 +690,8 @@ clave = f"mapa_{ubigeo}_{'-'.join(sel_ids)}_{(ss.punto or {}).get('label', '')}"
 st_folium(mapa, height=640, use_container_width=True, returned_objects=[], key=clave)
 
 st.caption("Capas: marco censal INEI (distritos, zonas, manzanas, ejes viales). "
-           "Direcciones: servicio de búsqueda de GEOPERÚ.")
+           "Direcciones: servicio de búsqueda de GEOPERÚ."
+           + (" Puntos de interés: Google Maps (consulta del 02/12/2026)." if POI_D is not None and len(POI_D) else ""))
 
 
 # ----------------------------------------------------------------------------
