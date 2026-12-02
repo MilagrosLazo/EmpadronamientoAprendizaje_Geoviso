@@ -44,6 +44,12 @@ El mensaje `_ARRAY_API not found` es una advertencia de pandas con un `bottlenec
 ## Zonas en el mapa
 El mapa es el centro de la pantalla. El selector «Zonas en el mapa» admite una o varias zonas (también se agregan desde el buscador, el GPS o las coordenadas). Cada zona elegida se resalta en rojo-naranja con sus manzanas y etiquetas; el mapa se encuadra sobre todas. Sin selección se ve el distrito completo.
 
+## Puntos de interés para el perifoneo
+Capa de colegios, mercados, comedores populares / ollas comunes y parques, levantada en Google Maps (consulta del 02/12/2026) para las zonas de San Juan de Lurigancho 086, 088, 097, 098 (prioritarias) y 091, 092 (perifoneo de La Huayrona, Jorge Basadre y San Ignacio).
+- **Archivo**: `data/puntos_interes_SJL.geojson`. La app lee todos los `data/puntos_interes_*.geojson` y muestra los del distrito elegido según la columna `ubigeo`; para otro distrito basta con agregar otro archivo con el mismo formato.
+- **En el mapa**: una capa por tipo (se pueden apagar desde el control de capas). Al tocar un punto se ve su nombre, zona, sector de perifoneo y un enlace para abrirlo en Google Maps.
+- **Ojo**: los puntos «Borde» están a menos de 80 m de la zona pero caen en una zona vecina (`zona_censal_real`). Google Maps casi no registra comedores ni ollas comunes en estas zonas; para completarlos conviene el registro del MIDIS (Mankachay / PCA).
+
 ## Despliegue en Streamlit Community Cloud
 1. Sube esta carpeta tal cual (incluye `data/marco_proyecto.gpkg`, 36 MB: marco INEI recortado a Ate, El Porvenir y SJL) a un repositorio de GitHub. Los datos del marco son públicos.
 2. En share.streamlit.io: *Create app* → repositorio, rama, archivo principal `app.py` → *Deploy*.
